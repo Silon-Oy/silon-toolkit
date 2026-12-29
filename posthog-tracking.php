@@ -6,6 +6,12 @@
  * - PostHog loads only when the WP Consent API category `marketing` is allowed
  *   (wp_has_consent() or the wp_consent_marketing cookie) and stops capturing when
  *   consent is withdrawn. Marketing, not statistics: the history is tied to a named person.
+ * - With POSTHOG_COOKIELESS on, visits without that consent (rejected or no choice yet) are
+ *   counted in PostHog's cookieless mode: no cookies or browser storage, no identification,
+ *   and an id that PostHog derives on its server and that changes daily. The PostHog project
+ *   must have "Cookieless tracking" on (Settings > Web analytics), otherwise PostHog drops
+ *   these events, and the site's privacy policy must describe the counting. Accepting on a
+ *   page that was already counted starts a new, consented visitor and records that page again.
  * - A newsletter link carries `?mb=<token>`. The parameter is removed from the address
  *   bar at once; with consent, the visitor is identified with it.
  * - On a Fluent Forms or Contact Form 7 submission the browser's PostHog id travels in two
@@ -19,7 +25,8 @@
  * both sides test the vector in token() below.
  *
  * Environment: POSTHOG_PROJECT_KEY (enables tracking), POSTHOG_HOST (ingestion host,
- * default EU Cloud), MB_TOKEN_SECRET (enables form identification). This repo is
+ * default EU Cloud), POSTHOG_COOKIELESS (1 = count visits without consent, default off),
+ * MB_TOKEN_SECRET (enables form identification). This repo is
  * public, so none of these may be committed.
  */
 
@@ -83,6 +90,7 @@ class PostHogTracking
             'fieldId' => self::FIELD_ID,
             'fieldState' => self::FIELD_STATE,
             'forms' => self::FORM_SELECTOR,
+            'cookieless' => self::is_cookieless_enabled(),
         ];
 
         wp_print_inline_script_tag(
@@ -265,7 +273,7 @@ class PostHogTracking
 
         return <<<JS
 (function () {
-  var cfg = window.silonPostHog, loaded = false, linkToken = null;
+  var cfg = window.silonPostHog, loaded = false, consented = false, counted = false, linkToken = null;
 
   // Remove the newsletter token from the address bar before anything records the URL.
   try {
@@ -296,22 +304,65 @@ class PostHogTracking
     input.value = value || '';
   }
 
+  // An earlier consent that has expired or was withdrawn leaves its opt-in and identity behind.
+  function forgetVisitor() {
+    var names = ['__ph_opt_in_out_' + cfg.key, 'ph_' + cfg.key];
+    function isOurs(name) { return names.some(function (own) { return name.indexOf(own) === 0; }); }
+    ['localStorage', 'sessionStorage'].forEach(function (store) {
+      try {
+        Object.keys(window[store]).filter(isOurs).forEach(function (name) { window[store].removeItem(name); });
+      } catch (e) {}
+    });
+    document.cookie.split('; ').map(function (pair) { return pair.split('=')[0]; }).filter(isOurs).forEach(function (name) {
+      var expired = name + '=; Max-Age=0; path=/';
+      document.cookie = expired;
+      // PostHog writes the cookie for the registrable domain, so try each parent domain.
+      var parts = window.location.hostname.split('.');
+      while (parts.length > 1) {
+        document.cookie = expired + '; domain=.' + parts.join('.');
+        parts.shift();
+      }
+    });
+  }
+
+  // Brings a loaded PostHog in line with the current choice. Called again when the library
+  // finishes loading, because the choice may have changed while it was on its way.
+  function applyConsent(ph) {
+    if (consented) {
+      if (ph.has_opted_out_capturing()) { ph.opt_in_capturing(); }
+      // This page was counted without an identity. Record it for the consented visitor too:
+      // it is the landing page that tells where the visitor came from.
+      if (counted) { counted = false; ph.capture('\$pageview'); }
+      if (linkToken) { ph.identify(linkToken); linkToken = null; }
+    } else if (ph.has_opted_out_capturing()) {
+      counted = true;
+    } else {
+      ph.opt_out_capturing();
+    }
+  }
+
   function load() {
     if (loaded) {
-      if (window.posthog.has_opted_out_capturing()) { window.posthog.opt_in_capturing(); }
+      if (window.posthog.__loaded) { applyConsent(window.posthog); }
       return;
     }
     loaded = true;
-    {$stub}
-    window.posthog.init(cfg.key, {
+    var options = {
       api_host: cfg.host,
       ui_host: cfg.uiHost,
       defaults: '2026-08-30',
       person_profiles: 'always',
       disable_session_recording: true,
       disable_surveys: true,
-      loaded: function (ph) { if (linkToken) { ph.identify(linkToken); } }
-    });
+      loaded: applyConsent
+    };
+    if (!consented) {
+      forgetVisitor();
+      options.cookieless_mode = 'on_reject';
+      options.opt_out_capturing_by_default = true;
+    }
+    {$stub}
+    window.posthog.init(cfg.key, options);
     // Capture phase: runs before the form plugin serialises the form for its AJAX submit.
     document.addEventListener('submit', function (event) {
       var form = event.target;
@@ -325,11 +376,13 @@ class PostHogTracking
 
   document.addEventListener('wp_listen_for_consent_change', function (event) {
     var value = event.detail && event.detail.marketing;
-    if (value === 'allow') { load(); }
-    if (value === 'deny' && loaded) { window.posthog.opt_out_capturing(); }
+    if (value !== 'allow' && value !== 'deny') { return; }
+    consented = value === 'allow';
+    if (consented || loaded) { load(); }
   });
 
-  if (hasConsent()) { load(); }
+  consented = hasConsent();
+  if (consented || cfg.cookieless) { load(); }
 })();
 JS;
     }
@@ -346,6 +399,11 @@ JS;
         $host = esc_url_raw((string) self::env('POSTHOG_HOST'), ['https']);
 
         return rtrim($host !== '' ? $host : self::DEFAULT_HOST, '/');
+    }
+
+    private static function is_cookieless_enabled(): bool
+    {
+        return filter_var(self::env('POSTHOG_COOKIELESS') ?? '', FILTER_VALIDATE_BOOLEAN);
     }
 
     private static function get_secret(): ?string
