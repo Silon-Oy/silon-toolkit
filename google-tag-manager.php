@@ -11,6 +11,10 @@
  *   The noscript fallback is intentionally omitted there because the
  *   conversational form is a JS-only experience.
  *
+ * The main script runs on wp_head priority 2, after the consent defaults that consent
+ * plugins print on priority 1. Google applies a consent default only to what comes after
+ * it: with GTM first, its tags set the _gcl_au cookie before the visitor had chosen.
+ *
  * The GTM_ID is validated against the expected GTM-XXXXXXX format to avoid
  * emitting broken markup or opening an injection vector.
  *
@@ -28,13 +32,16 @@ if (!defined('ABSPATH')) {
 
 class GoogleTagManager
 {
+    /** After the consent defaults (priority 1), which must be in the dataLayer before GTM starts. */
+    private const HEAD_PRIORITY = 2;
+
     public static function init(): void
     {
         if ( ! function_exists('getenv') || self::get_gtm_id() === null) {
             return;
         }
 
-        add_action('wp_head', [self::class, 'render_head_script'], 1);
+        add_action('wp_head', [self::class, 'render_head_script'], self::HEAD_PRIORITY);
         add_action('wp_body_open', [self::class, 'render_body_noscript'], 1);
 
         // Fluent Forms Conversational Form uses its own standalone template
